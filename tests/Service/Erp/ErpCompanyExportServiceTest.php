@@ -24,7 +24,8 @@ class ErpCompanyExportServiceTest extends TestCase
     {
         $sageCreated = false;
         $sagePayload = [];
-        $contactPayload = [];
+        $contactPayloads = [];
+        $contactReads = 0;
         $deliveryPayload = [];
         $hubspotPayload = [];
         $company = $this->createEligibleCompany()
@@ -43,6 +44,10 @@ class ErpCompanyExportServiceTest extends TestCase
                 'naf_code' => '4639B',
                 'tva_intracommunautaire' => 'FR12345678901',
                 'hubspot_owner_id' => 'owner-1',
+                'billing_contact__first_name' => 'Camille',
+                'billing_contact__last_name' => 'Durand',
+                'billing_email' => 'billing@example.com',
+                'billing_phone_number' => '0102030407',
                 'insured_credit_limit' => '15000.50',
                 'name_of_the_warehouse' => 'Entrepot ACME',
                 'delivery_address' => '20 rue du Port',
@@ -70,7 +75,7 @@ class ErpCompanyExportServiceTest extends TestCase
             ->willReturn((new Commercial())->setSageFirstName('Jean')->setSageLastName('MARTIN'));
 
         $sageHttpClient = new MockHttpClient(
-            static function (string $method, string $url, array $options) use (&$sageCreated, &$sagePayload, &$contactPayload, &$deliveryPayload): MockResponse {
+            static function (string $method, string $url, array $options) use (&$sageCreated, &$sagePayload, &$contactPayloads, &$contactReads, &$deliveryPayload): MockResponse {
                 $path = parse_url($url, PHP_URL_PATH);
 
                 if ($method === 'POST' && $path === '/auth/login') {
@@ -78,7 +83,10 @@ class ErpCompanyExportServiceTest extends TestCase
                 }
 
                 if ($method === 'GET' && $path === '/Clients') {
-                    return self::jsonResponse(['results' => []]);
+                    return self::jsonResponse(['results' => $sageCreated ? [[
+                        'reference' => $sagePayload['reference'],
+                        'representant' => 'Jean MARTIN',
+                    ]] : []]);
                 }
 
                 if ($method === 'POST' && $path === '/Clients') {
@@ -90,12 +98,13 @@ class ErpCompanyExportServiceTest extends TestCase
 
                 if ($method === 'GET' && in_array($path, ['/Contacts', '/Livraisons'], true)) {
                     self::assertTrue($sageCreated);
+                    $contactReads += $path === '/Contacts' ? 1 : 0;
 
                     return new MockResponse('{"message":"Aucun resultat"}', ['http_code' => 404]);
                 }
 
                 if ($method === 'POST' && $path === '/Contacts') {
-                    $contactPayload = json_decode((string) $options['body'], true, 512, JSON_THROW_ON_ERROR);
+                    $contactPayloads[] = json_decode((string) $options['body'], true, 512, JSON_THROW_ON_ERROR);
 
                     return self::jsonResponse(['success' => true]);
                 }
@@ -157,10 +166,12 @@ class ErpCompanyExportServiceTest extends TestCase
         self::assertSame('12345678900012', $sagePayload['siret']);
         self::assertSame('4639B', $sagePayload['codeNaf']);
         self::assertSame('FR12345678901', $sagePayload['identifiantTva']);
-        self::assertSame('MARTIN, Jean', $sagePayload['representant']);
+        self::assertSame('Jean MARTIN', $sagePayload['representant']);
         self::assertSame(15000.5, $sagePayload['encoursAutorise']);
         self::assertSame(15000.5, $sagePayload['assuranceCredit']);
         self::assertSame(['HUBSPOT_ID' => 'company-123', 'Facturation palette' => 'OUI'], $sagePayload['champsLibres']);
+        self::assertSame(1, $contactReads);
+        self::assertCount(2, $contactPayloads);
         self::assertSame([
             'client' => '9ACME',
             'nom' => 'Dupont',
@@ -171,7 +182,14 @@ class ErpCompanyExportServiceTest extends TestCase
             'linkedin' => 'https://linkedin.com/in/marie',
             'email' => 'marie@example.com',
             'hubSpotID' => 'contact-123',
-        ], $contactPayload);
+        ], $contactPayloads[0]);
+        self::assertSame([
+            'client' => '9ACME',
+            'nom' => 'Durand',
+            'prenom' => 'Camille',
+            'email' => 'billing@example.com',
+            'telephone' => '0102030407',
+        ], $contactPayloads[1]);
         self::assertSame([
             'client' => '9ACME',
             'intitule' => 'Entrepot ACME',
@@ -376,14 +394,18 @@ class ErpCompanyExportServiceTest extends TestCase
         $company = $this->createEligibleCompany()->setIdErp('CLI-001')->setRawProperties([
             'name_of_the_warehouse' => 'Entrepot ACME',
             'delivery_address' => 'Nouvelle adresse',
+            'billing_contact__first_name' => 'Camille',
+            'billing_contact__last_name' => 'Durand',
+            'billing_email' => 'billing@example.com',
         ]);
         $contact = (new HubspotContact())->setHubspotId('contact-123')->setLastname('Nouveau')->setFirstname('Marie');
         $company->addCompanyContact((new HubspotCompanyContact())->setContact($contact)->setIsPrimary(true));
         $oldIsMain = true;
         $contactUpdates = 0;
+        $billingUpdates = 0;
         $deliveryUpdates = 0;
         $sageHttpClient = new MockHttpClient(
-            static function (string $method, string $url, array $options) use (&$oldIsMain, &$contactUpdates, &$deliveryUpdates): MockResponse {
+            static function (string $method, string $url, array $options) use (&$oldIsMain, &$contactUpdates, &$billingUpdates, &$deliveryUpdates): MockResponse {
                 $path = parse_url($url, PHP_URL_PATH);
 
                 if ($method === 'POST' && $path === '/auth/login') {
@@ -393,9 +415,10 @@ class ErpCompanyExportServiceTest extends TestCase
                 if ($method === 'GET') {
                     return match ($path) {
                         '/Clients' => self::jsonResponse(['results' => [['reference' => 'CLI-001']]]),
-                        '/Contacts' => self::jsonResponse([[
-                            'nom' => 'Ancien', 'prenom' => 'Marie', 'hubSpotID' => 'contact-123',
-                        ]]),
+                        '/Contacts' => self::jsonResponse([
+                            ['nom' => 'Ancien', 'prenom' => 'Marie', 'hubSpotID' => 'contact-123'],
+                            ['nom' => 'DURAND', 'prenom' => 'Camille', 'hubSpotID' => ''],
+                        ]),
                         '/Livraisons' => self::jsonResponse([
                             ['intitule' => 'Autre entrepot', 'livraisonPrincipal' => $oldIsMain],
                             ['intitule' => 'Entrepot ACME', 'livraisonPrincipal' => false],
@@ -407,7 +430,11 @@ class ErpCompanyExportServiceTest extends TestCase
                 self::assertSame('PATCH', $method, 'Retries must not create duplicate contacts or addresses.');
                 $payload = json_decode((string) $options['body'], true, 512, JSON_THROW_ON_ERROR);
 
-                if ($path === '/Contacts') {
+                if ($path === '/Contacts' && $payload['nom'] === 'DURAND') {
+                    ++$billingUpdates;
+                    self::assertSame('billing@example.com', $payload['email']);
+                    self::assertArrayNotHasKey('hubSpotID', $payload);
+                } elseif ($path === '/Contacts') {
                     ++$contactUpdates;
                     self::assertSame('Ancien', $payload['nom']);
                     self::assertSame('Nouveau', $payload['nouveauNom']);
@@ -436,7 +463,49 @@ class ErpCompanyExportServiceTest extends TestCase
 
         self::assertFalse($oldIsMain);
         self::assertSame(2, $contactUpdates);
+        self::assertSame(2, $billingUpdates);
         self::assertSame(2, $deliveryUpdates);
+    }
+
+    public function testSharedPrimaryAndBillingContactIsCreatedOnce(): void
+    {
+        $company = $this->createEligibleCompany()->setIdErp('CLI-001')->setRawProperties([
+            'billing_contact__first_name' => 'marie',
+            'billing_contact__last_name' => 'DUPONT',
+            'billing_email' => 'marie.billing@example.com',
+            'billing_phone_number' => '0102030407',
+        ]);
+        $primary = (new HubspotContact())->setHubspotId('contact-123')
+            ->setFirstname('Marie')->setLastname('Dupont')->setPhone('0102030406');
+        $company->addCompanyContact((new HubspotCompanyContact())->setContact($primary)->setIsPrimary(true));
+        $contacts = [];
+        $sage = new MockHttpClient(static function (string $method, string $url, array $options) use (&$contacts): MockResponse {
+            $path = parse_url($url, PHP_URL_PATH);
+
+            if ($method === 'POST' && $path === '/Contacts') {
+                $contacts[] = json_decode((string) $options['body'], true, 512, JSON_THROW_ON_ERROR);
+
+                return self::jsonResponse(['success' => true]);
+            }
+
+            return match ([$method, $path]) {
+                ['POST', '/auth/login'] => self::jsonResponse(['accessToken' => 'sage-token']),
+                ['GET', '/Clients'] => self::jsonResponse([['reference' => 'CLI-001']]),
+                ['PATCH', '/Clients'] => self::jsonResponse(['success' => true]),
+                ['GET', '/Contacts'] => self::jsonResponse([]),
+                default => self::fail(sprintf('Unexpected Sage request: %s %s', $method, $path)),
+            };
+        });
+        $this->createService(
+            $this->createStub(HubspotCompanyRepository::class),
+            $sage,
+            new MockHttpClient(static fn (): MockResponse => self::jsonResponse(['id' => 'company-123'])),
+        )->sendCompanyToErp($company);
+
+        self::assertCount(1, $contacts);
+        self::assertSame('contact-123', $contacts[0]['hubSpotID']);
+        self::assertSame('marie.billing@example.com', $contacts[0]['email']);
+        self::assertSame('0102030406', $contacts[0]['telephone']);
     }
 
     public function testInvalidCreditLimitFailsBeforeAnyExternalWrite(): void
@@ -455,28 +524,54 @@ class ErpCompanyExportServiceTest extends TestCase
         $service->sendCompanyToErp($company);
     }
 
-    public function testRepresentativeFallsBackToHubspotOwnerIdentity(): void
+    #[DataProvider('representativeSources')]
+    public function testRepresentativeUsesSageIdentityWhenHubSpotHasNoDirectMapping(bool $mappedUserId): void
     {
         $company = $this->createEligibleCompany()->setIdErp('CLI-001')->setRawProperties(['hubspot_owner_id' => 'owner-1']);
         $hubspotHttpClient = new MockHttpClient(static function (string $method, string $url): MockResponse {
             return match ([$method, parse_url($url, PHP_URL_PATH)]) {
-                ['GET', '/crm/v3/owners/owner-1'] => self::jsonResponse(['firstName' => 'Jean', 'lastName' => 'Martin']),
+                ['GET', '/crm/v3/owners/owner-1'] => self::jsonResponse(['firstName' => 'Jean', 'lastName' => 'Martin', 'userId' => 42]),
                 ['PATCH', '/crm/objects/v3/companies/company-123'] => self::jsonResponse(['id' => 'company-123']),
                 default => self::fail(sprintf('Unexpected HubSpot request: %s %s', $method, $url)),
             };
         });
 
+        $commercials = $this->createStub(CommercialRepository::class);
+        $commercials->method('findOneBy')->willReturnCallback(static fn (array $criteria): ?Commercial =>
+            $mappedUserId && $criteria['hubspotId'] === '42' ? (new Commercial())->setSageFirstName('Jean')->setSageLastName('MARTIN') : null
+        );
+        $calls = [];
+        $sageHttpClient = new MockHttpClient(static function (string $method, string $url) use (&$calls): MockResponse {
+            $path = parse_url($url, PHP_URL_PATH);
+            $calls[] = [$method, $path];
+
+            return match ([$method, $path]) {
+                ['POST', '/auth/login'] => self::jsonResponse(['accessToken' => 'sage-token']),
+                ['GET', '/Collaborateurs'] => self::jsonResponse([['prenom' => 'Jean', 'nom' => 'MARTIN']]),
+                ['GET', '/Clients'] => self::jsonResponse([[
+                    'reference' => 'CLI-001',
+                    'representant' => in_array(['PATCH', '/Clients'], $calls, true) ? 'Jean MARTIN' : '',
+                ]]),
+                ['PATCH', '/Clients'] => self::jsonResponse(['success' => true]),
+                default => self::fail(sprintf('Unexpected Sage request: %s %s', $method, $path)),
+            };
+        });
         $result = $this->createService(
             $this->createStub(HubspotCompanyRepository::class),
-            new MockHttpClient([
-                self::jsonResponse(['accessToken' => 'sage-token']),
-                self::jsonResponse(['results' => [['reference' => 'CLI-001']]]),
-                self::jsonResponse(['success' => true]),
-            ]),
+            $sageHttpClient,
             $hubspotHttpClient,
+            $commercials,
         )->sendCompanyToErp($company);
 
-        self::assertSame('Martin, Jean', $result['payload']['representant']);
+        self::assertSame('Jean MARTIN', $result['payload']['representant']);
+        self::assertSame(!$mappedUserId, in_array(['GET', '/Collaborateurs'], $calls, true));
+        self::assertSame(['GET', '/Clients'], end($calls));
+    }
+
+    public static function representativeSources(): iterable
+    {
+        yield 'Sage collaborator' => [false];
+        yield 'local HubSpot user ID' => [true];
     }
 
     public function testRemovedPrimaryAssociationIsNotExportedAgain(): void

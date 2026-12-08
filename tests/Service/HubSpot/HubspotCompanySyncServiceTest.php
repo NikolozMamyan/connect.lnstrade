@@ -47,6 +47,10 @@ class HubspotCompanySyncServiceTest extends TestCase
                 'country' => 'France',
                 'company_country_en' => 'Germany',
                 'insured_credit_limit' => '15000',
+                'billing_contact__first_name' => 'Camille',
+                'billing_contact__last_name' => 'Durand',
+                'billing_email' => 'billing@example.com',
+                'billing_phone_number' => '0102030407',
                 'delivery_address' => 'Berlin',
                 'linkedin_company_page' => 'https://linkedin.com/company/acme',
             ],
@@ -60,6 +64,9 @@ class HubspotCompanySyncServiceTest extends TestCase
             self::assertContains('company_country_en', $query['properties']);
             self::assertContains('linkedin_company_page', $query['properties']);
             self::assertContains('insured_credit_limit', $query['properties']);
+            foreach (['billing_contact__first_name', 'billing_contact__last_name', 'billing_email', 'billing_phone_number'] as $property) {
+                self::assertContains($property, $query['properties']);
+            }
             self::assertContains('delivery_address', $query['properties']);
             self::assertSame(['contacts'], $query['associations']);
         };
@@ -106,6 +113,7 @@ class HubspotCompanySyncServiceTest extends TestCase
 
         self::assertSame('Germany', $company->getCountry());
         self::assertSame('15000', $company->getRawProperties()['insured_credit_limit']);
+        self::assertSame('billing@example.com', $company->getRawProperties()['billing_email']);
         self::assertSame(2, $result['savedContacts']);
         self::assertSame(3, $result['savedRelations']);
         self::assertCount(3, $company->getCompanyContacts());

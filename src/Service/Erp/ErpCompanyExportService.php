@@ -100,7 +100,7 @@ class ErpCompanyExportService
         return $this->exportCompany($company);
     }
 
-    private function buildErpPayload(HubspotCompany $company): ?array
+    private function buildErpPayload(HubspotCompany $company, ?HubspotContact $mainContact): ?array
     {
         $reference = $this->resolveReference($company);
 
@@ -108,7 +108,6 @@ class ErpCompanyExportService
             return null;
         }
 
-        $mainContact = $this->resolveMainContact($company);
         $properties = $company->getRawProperties() ?? [];
         $country = $this->truncate($properties['company_country_en'] ?? $company->getCountry(), 150);
         $isFrance = in_array(mb_strtolower((string) $country), ['france', 'fr'], true);
@@ -162,7 +161,8 @@ class ErpCompanyExportService
             ];
         }
 
-        $payload = $this->buildErpPayload($company);
+        $mainContact = $this->resolveMainContact($company);
+        $payload = $this->buildErpPayload($company, $mainContact);
 
         if ($payload === null) {
             return [
@@ -176,7 +176,7 @@ class ErpCompanyExportService
         $payload = $result['payload'];
         $reference = (string) ($payload['reference'] ?? '');
 
-        $this->upsertMainContact($company, $reference);
+        $this->upsertContacts($company, $mainContact, $reference);
         $this->upsertDeliveryAddress($company, $reference);
         $this->syncErpReferenceToHubSpot($company, $reference);
         $this->saveErpReference($company, $reference);
@@ -259,21 +259,19 @@ class ErpCompanyExportService
             $payload['reference'] = $reference;
         }
 
-        if ($existing !== null) {
-            $response = $this->sageClient->patch('/Clients', $payload);
+        $response = $existing === null
+            ? $this->sageClient->post('/Clients', $payload)
+            : $this->sageClient->patch('/Clients', $payload);
+        $representative = $payload['representant'] ?? null;
 
-            return [
-                'action' => 'update',
-                'reference' => $reference,
-                'payload' => $payload,
-                'response' => $response,
-            ];
+        if ($representative !== null
+            && mb_strtolower(trim((string) ($existing['representant'] ?? ''))) !== mb_strtolower($representative)
+        ) {
+            $this->checkRepresentative($reference, $representative);
         }
 
-        $response = $this->sageClient->post('/Clients', $payload);
-
         return [
-            'action' => 'create',
+            'action' => $existing === null ? 'create' : 'update',
             'reference' => $reference,
             'payload' => $payload,
             'response' => $response,
@@ -315,9 +313,11 @@ class ErpCompanyExportService
 
     private function resolveMainContact(HubspotCompany $company): ?HubspotContact
     {
-        $fallback = null;
-        $currentAssociations = $company->getRawPayload()['associations']['contacts']['results'] ?? null;
+        $snapshot = $company->getRawPayload();
+        $currentAssociations = $snapshot === null ? null : ($snapshot['associations']['contacts']['results'] ?? []);
         $currentRelations = [];
+        $contacts = [];
+        $primaryContacts = [];
 
         foreach ($currentAssociations ?? [] as $association) {
             $currentRelations[(string) ($association['id'] ?? '') . '|' . (string) ($association['type'] ?? '')] = true;
@@ -338,16 +338,23 @@ class ErpCompanyExportService
                 continue;
             }
 
-            if ($relation->isPrimary() === true) {
-                return $contact;
-            }
+            $contactId = (string) $contact->getHubspotId();
+            $contacts[$contactId] = $contact;
 
-            if ($fallback === null) {
-                $fallback = $contact;
+            if ($relation->isPrimary() === true) {
+                $primaryContacts[$contactId] = $contact;
             }
         }
 
-        return $fallback;
+        $candidates = $primaryContacts !== [] ? $primaryContacts : $contacts;
+
+        if (count($candidates) > 1) {
+            $this->logger->warning('Contact principal HubSpot ambigu pour le client Sage.', [
+                'companyHubspotId' => $company->getHubspotId(),
+            ]);
+        }
+
+        return count($candidates) === 1 ? reset($candidates) : null;
     }
 
     private function resolveRepresentative(string $ownerId): ?string
@@ -358,25 +365,89 @@ class ErpCompanyExportService
             return null;
         }
 
-        if (isset($this->representatives[$ownerId])) {
+        if (array_key_exists($ownerId, $this->representatives)) {
             return $this->representatives[$ownerId];
         }
 
-        $commercial = $this->commercialRepository->findOneBy(['hubspotId' => $ownerId]);
-        $firstName = $this->truncate($commercial?->getSageFirstName(), 100);
-        $lastName = $this->truncate($commercial?->getSageLastName(), 100);
+        $configured = $this->findConfiguredRepresentative($ownerId);
 
-        if ($firstName === null || $lastName === null) {
-            $owner = $this->hubSpotClient->get(sprintf('/crm/v3/owners/%s', rawurlencode($ownerId)));
-            $firstName = $this->truncate($owner['firstName'] ?? null, 100);
-            $lastName = $this->truncate($owner['lastName'] ?? null, 100);
+        if ($configured !== null) {
+            return $this->representatives[$ownerId] = $configured;
         }
+
+        $owner = $this->hubSpotClient->get(sprintf('/crm/v3/owners/%s', rawurlencode($ownerId)));
+        $userId = trim((string) ($owner['userId'] ?? ''));
+
+        if ($userId !== '' && $userId !== $ownerId) {
+            $configured = $this->findConfiguredRepresentative($userId);
+
+            if ($configured !== null) {
+                return $this->representatives[$ownerId] = $configured;
+            }
+        }
+
+        $firstName = $this->truncate($owner['firstName'] ?? null, 100);
+        $lastName = $this->truncate($owner['lastName'] ?? null, 100);
 
         if ($firstName === null || $lastName === null) {
             throw new \RuntimeException(sprintf('Identite Sage du representant HubSpot %s incomplete.', $ownerId));
         }
 
-        return $this->representatives[$ownerId] = $lastName . ', ' . $firstName;
+        try {
+            $response = $this->sageClient->get('/Collaborateurs', ['nom' => mb_strtoupper($lastName), 'prenom' => $firstName]);
+            $collaborators = $response['results'] ?? $response;
+        } catch (\RuntimeException $exception) {
+            if (!str_contains($exception->getMessage(), 'Erreur API Sage [404]')) {
+                throw $exception;
+            }
+
+            $collaborators = [];
+        }
+
+        $collaborator = $collaborators[0] ?? [];
+
+        if (count($collaborators) === 1
+            && mb_strtolower(trim((string) ($collaborator['prenom'] ?? ''))) === mb_strtolower($firstName)
+            && mb_strtolower(trim((string) ($collaborator['nom'] ?? ''))) === mb_strtolower($lastName)
+        ) {
+            return $this->representatives[$ownerId] = trim($collaborator['prenom']).' '.trim($collaborator['nom']);
+        }
+
+        $this->logger->warning('Aucun representant Sage unique pour le proprietaire HubSpot.', ['ownerId' => $ownerId]);
+
+        return $this->representatives[$ownerId] = null;
+    }
+
+    private function findConfiguredRepresentative(string $hubspotId): ?string
+    {
+        $commercial = $this->commercialRepository->findOneBy(['hubspotId' => $hubspotId]);
+        $firstName = $this->truncate($commercial?->getSageFirstName(), 100);
+        $lastName = $this->truncate($commercial?->getSageLastName(), 100);
+
+        return $firstName !== null && $lastName !== null ? $firstName.' '.$lastName : null;
+    }
+
+    private function checkRepresentative(string $reference, string $expected): void
+    {
+        try {
+            $client = $this->findClientByReference($reference);
+            $actual = trim((string) ($client['representant'] ?? ''));
+        } catch (\Throwable $exception) {
+            $this->logger->warning('Verification du representant Sage indisponible.', [
+                'reference' => $reference,
+                'exception' => $exception,
+            ]);
+
+            return;
+        }
+
+        if (mb_strtolower($actual) !== mb_strtolower($expected)) {
+            $this->logger->warning('Representant non confirme apres envoi du client Sage.', [
+                'reference' => $reference,
+                'attendu' => $expected,
+                'obtenu' => $actual,
+            ]);
+        }
     }
 
     private function normalizeCreditLimit(mixed $value): ?float
@@ -392,43 +463,86 @@ class ErpCompanyExportService
         return (float) $value;
     }
 
-    private function upsertMainContact(HubspotCompany $company, string $reference): void
+    private function upsertContacts(HubspotCompany $company, ?HubspotContact $mainContact, string $reference): void
     {
-        $contact = $this->resolveMainContact($company);
+        $properties = $company->getRawProperties() ?? [];
+        $primary = $this->removeNulls([
+            'client' => $reference,
+            'nom' => $this->truncate($mainContact?->getLastname(), 150),
+            'prenom' => $this->truncate($mainContact?->getFirstname(), 150),
+            'fonction' => $this->truncate($mainContact?->getJobtitle(), 255),
+            'telephone' => $this->truncate($mainContact?->getPhone(), 255),
+            'portable' => $this->truncate($mainContact?->getMobilephone(), 255),
+            'linkedin' => $this->truncate($mainContact?->getRawProperties()['hs_linkedin_url'] ?? null, 255),
+            'email' => $this->truncate($mainContact?->getEmail(), 255),
+            'hubSpotID' => $mainContact?->getHubspotId(),
+        ]);
+        $billing = $this->removeNulls([
+            'client' => $reference,
+            'nom' => $this->truncate($properties['billing_contact__last_name'] ?? null, 150),
+            'prenom' => $this->truncate($properties['billing_contact__first_name'] ?? null, 150),
+            'email' => $this->truncate($properties['billing_email'] ?? null, 255),
+            'telephone' => $this->truncate($properties['billing_phone_number'] ?? null, 255),
+        ]);
 
-        if ($contact === null) {
+        if (isset($primary['nom'], $billing['nom']) && $this->sameContactName($primary, $billing)) {
+            $primary += $billing;
+            $billing = [];
+        }
+
+        if (count($billing) > 1 && !isset($billing['nom'])) {
+            $this->logger->warning('Nom de famille manquant pour le contact de facturation Sage.', ['reference' => $reference]);
+        }
+
+        $payloads = array_filter([$primary, $billing], static fn (array $contact): bool => isset($contact['nom']));
+
+        if ($payloads === []) {
             return;
         }
 
-        $payload = $this->removeNulls([
-            'client' => $reference,
-            'nom' => $this->truncate($contact->getLastname(), 150),
-            'prenom' => $this->truncate($contact->getFirstname(), 150),
-            'fonction' => $this->truncate($contact->getJobtitle(), 255),
-            'telephone' => $this->truncate($contact->getPhone(), 255),
-            'portable' => $this->truncate($contact->getMobilephone(), 255),
-            'linkedin' => $this->truncate($contact->getRawProperties()['hs_linkedin_url'] ?? null, 255),
-            'email' => $this->truncate($contact->getEmail(), 255),
-            'hubSpotID' => $contact->getHubspotId(),
-        ]);
+        $contacts = array_filter($this->findRelatedEntries('/Contacts', $reference), 'is_array');
 
-        foreach ($this->findRelatedEntries('/Contacts', $reference) as $existing) {
-            $sameId = $contact->getHubspotId() !== null && (string) ($existing['hubSpotID'] ?? '') === $contact->getHubspotId();
-            $sameName = strcasecmp(trim((string) ($existing['nom'] ?? '')), (string) ($payload['nom'] ?? '')) === 0
-                && strcasecmp(trim((string) ($existing['prenom'] ?? '')), (string) ($payload['prenom'] ?? '')) === 0;
+        foreach ($payloads as $payload) {
+            $this->upsertContact($payload, $contacts);
+        }
+    }
 
-            if ($sameId || $sameName) {
-                $payload['nouveauNom'] = $payload['nom'] ?? '';
-                $payload['nouveauPrenom'] = $payload['prenom'] ?? '';
-                $payload['nom'] = $existing['nom'] ?? '';
-                $payload['prenom'] = $existing['prenom'] ?? '';
-                $this->sageClient->patch('/Contacts', $payload);
+    private function upsertContact(array $payload, array &$contacts): void
+    {
+        $match = null;
 
-                return;
+        foreach ($contacts as $key => $existing) {
+            if (isset($payload['hubSpotID']) && (string) ($existing['hubSpotID'] ?? '') === $payload['hubSpotID']) {
+                $match = $key;
+                break;
+            }
+
+            if ($match === null && $this->sameContactName($payload, $existing)) {
+                $match = $key;
             }
         }
 
-        $this->sageClient->post('/Contacts', $payload);
+        if ($match === null) {
+            $this->sageClient->post('/Contacts', $payload);
+            $contacts[] = $payload;
+
+            return;
+        }
+
+        $existing = $contacts[$match];
+        $this->sageClient->patch('/Contacts', array_replace($payload, [
+            'nom' => $existing['nom'] ?? '',
+            'prenom' => $existing['prenom'] ?? '',
+            'nouveauNom' => $payload['nom'],
+            'nouveauPrenom' => $payload['prenom'] ?? ($existing['prenom'] ?? ''),
+        ]));
+        $contacts[$match] = $payload + $existing;
+    }
+
+    private function sameContactName(array $left, array $right): bool
+    {
+        return mb_strtolower(trim((string) ($left['nom'] ?? ''))) === mb_strtolower(trim((string) ($right['nom'] ?? '')))
+            && mb_strtolower(trim((string) ($left['prenom'] ?? ''))) === mb_strtolower(trim((string) ($right['prenom'] ?? '')));
     }
 
     private function upsertDeliveryAddress(HubspotCompany $company, string $reference): void
