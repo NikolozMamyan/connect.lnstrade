@@ -337,10 +337,16 @@
                         </div>
                         <button class="sample-camera__done" type="button" data-close-camera>Terminer</button>
                     </div>
-                    <div class="sample-camera__viewport">
+                    <div class="sample-camera__viewport" data-camera-viewport>
                         <video data-camera-video playsinline muted></video>
                         <div class="sample-camera__frame"><i></i><i></i><i></i><i></i></div>
                         <div class="sample-camera__line"></div>
+                        <div class="sample-camera__tools">
+                            <div class="sample-camera__zoom" data-camera-zoom hidden></div>
+                            <button class="sample-camera__torch" type="button" data-camera-torch aria-label="Lampe" hidden>
+                                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 2h6v5l-2 3v12h-2V10L9 7z"/></svg>
+                            </button>
+                        </div>
                     </div>
                     <p class="sample-camera__status" data-camera-status>Autorisation de la caméra en cours…</p>
 

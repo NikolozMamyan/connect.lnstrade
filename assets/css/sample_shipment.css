@@ -361,15 +361,24 @@ button { -webkit-tap-highlight-color: transparent; }
 .sample-camera__done { height: 38px; padding: 0 16px; border: 0; border-radius: 999px; color: #10162b; background: #fff; font-size: 14px; font-weight: 800; cursor: pointer; }
 .sample-camera__viewport { position: relative; aspect-ratio: 4 / 3; overflow: hidden; background: #050710; }
 .sample-camera__viewport video { width: 100%; height: 100%; object-fit: cover; }
-.sample-camera__viewport::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 999px rgba(0,0,0,.36); clip-path: polygon(0 0,100% 0,100% 100%,0 100%,0 0,12% 21%,12% 75%,88% 75%,88% 21%,12% 21%); pointer-events: none; }
-.sample-camera__frame { position: absolute; z-index: 2; inset: 21% 12% 25%; }
-.sample-camera__frame i { position: absolute; width: 35px; height: 35px; border-color: #6de7d5; border-style: solid; }
+.sample-camera__viewport::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 999px rgba(0,0,0,.36); clip-path: polygon(0 0,100% 0,100% 100%,0 100%,0 0,10% 36%,10% 64%,90% 64%,90% 36%,10% 36%); pointer-events: none; }
+.sample-camera__frame { position: absolute; z-index: 2; inset: 36% 10%; }
+.sample-camera__frame i { position: absolute; width: 24px; height: 24px; border-color: #6de7d5; border-style: solid; }
 .sample-camera__frame i:nth-child(1) { top: 0; left: 0; border-width: 3px 0 0 3px; border-radius: 8px 0 0; }
 .sample-camera__frame i:nth-child(2) { top: 0; right: 0; border-width: 3px 3px 0 0; border-radius: 0 8px 0 0; }
 .sample-camera__frame i:nth-child(3) { bottom: 0; right: 0; border-width: 0 3px 3px 0; border-radius: 0 0 8px; }
 .sample-camera__frame i:nth-child(4) { bottom: 0; left: 0; border-width: 0 0 3px 3px; border-radius: 0 0 0 8px; }
-.sample-camera__line { position: absolute; z-index: 3; left: 14%; right: 14%; top: 26%; height: 2px; background: #6de7d5; box-shadow: 0 0 15px #00e5c3; animation: sample-scan 2s ease-in-out infinite alternate; }
-@keyframes sample-scan { to { top: 70%; } }
+.sample-camera__line { position: absolute; z-index: 3; left: 12%; right: 12%; top: 50%; height: 2px; background: #6de7d5; box-shadow: 0 0 15px #00e5c3; animation: sample-scan 2s ease-in-out infinite alternate; }
+@keyframes sample-scan { from { opacity: .35; } to { opacity: 1; } }
+.sample-camera__viewport { cursor: crosshair; }
+.sample-camera__tools { position: absolute; z-index: 4; left: 12px; right: 12px; bottom: 12px; display: flex; align-items: center; justify-content: center; gap: 10px; }
+.sample-camera__zoom { display: flex; gap: 4px; padding: 4px; border-radius: 999px; background: rgba(0,0,0,.5); backdrop-filter: blur(8px); }
+.sample-camera__zoom button, .sample-camera__torch { min-width: 40px; height: 36px; padding: 0 10px; border: 0; border-radius: 999px; color: #fff; background: transparent; font-size: 13px; font-weight: 800; cursor: pointer; }
+.sample-camera__zoom button.is-active { color: #10162b; background: #fff; }
+.sample-camera__torch { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; background: rgba(0,0,0,.5); backdrop-filter: blur(8px); }
+.sample-camera__torch.is-active { color: #10162b; background: #ffd84d; }
+.sample-camera__torch svg { width: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; }
+.sample-camera.has-sheet .sample-camera__tools { display: none; }
 .sample-camera__status { min-height: 19px; margin: 0; padding: 14px 18px 17px; color: rgba(255,255,255,.7); text-align: center; font-size: 13px; }
 .sample-camera__status[data-type="success"] { color: #6de7d5; }
 .sample-camera__status[data-type="error"] { color: #ff9baa; }

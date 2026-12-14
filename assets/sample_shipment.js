@@ -1,4 +1,5 @@
-import { BrowserMultiFormatReader } from '@zxing/browser';
+import { BarcodeFormat, BrowserMultiFormatReader } from '@zxing/browser';
+import { DecodeHintType } from '@zxing/library';
 import './css/sample_shipment.css';
 
 const root = document.querySelector('[data-sample-app]');
@@ -99,13 +100,20 @@ if (root) {
         let submitting = false;
         let activeRequestToken = localStorage.getItem(TOKEN_KEY);
         let draftGeneration = 0;
-        let scannerControls = null;
+        let cameraStream = null;
+        let scanTimer = null;
+        let barcodeDetector = null;
+        const scanCanvas = document.createElement('canvas');
+        const ZOOM_KEY = `${storagePrefix}-zoom-v1`;
         let scannerBusy = false;
         let lastScannedCode = '';
         let lastScannedAt = 0;
         let highlightReference = null;
         let sheetItem = null;
-        const codeReader = new BrowserMultiFormatReader();
+        const codeReader = new BrowserMultiFormatReader(new Map([
+            [DecodeHintType.POSSIBLE_FORMATS, [BarcodeFormat.EAN_13, BarcodeFormat.EAN_8, BarcodeFormat.UPC_A, BarcodeFormat.UPC_E, BarcodeFormat.CODE_128, BarcodeFormat.CODE_39, BarcodeFormat.ITF]],
+            [DecodeHintType.TRY_HARDER, true],
+        ]));
 
         const cartElement = root.querySelector('[data-cart]');
         const cartEmpty = root.querySelector('[data-cart-empty]');
@@ -655,49 +663,182 @@ if (root) {
             }
         });
 
+        async function handleScannedCode(code) {
+            const now = Date.now();
+            if (!code || (code === lastScannedCode && now - lastScannedAt < 1500)) return;
+            lastScannedCode = code;
+            lastScannedAt = now;
+            scannerBusy = true;
+            const generation = draftGeneration;
+            cameraStatus.textContent = `Code détecté : ${code}`;
+
+            let sheetOpened = false;
+            try {
+                const data = await lookupBarcode(code);
+                if (generation !== draftGeneration || currentStep !== 1 || cameraModal.hidden) return;
+                const added = addProduct(data.product);
+                if (added) {
+                    openScanSheet(added.item, added.isNew);
+                    sheetOpened = true;
+                }
+            } catch (error) {
+                cameraStatus.textContent = error.message;
+                cameraStatus.dataset.type = 'error';
+                if (error.status === 401) window.location.reload();
+            } finally {
+                // Le scan reste en pause tant que la date n'est pas validée.
+                if (!sheetOpened) {
+                    window.setTimeout(() => {
+                        scannerBusy = false;
+                    }, 450);
+                }
+            }
+        }
+
+        async function getBarcodeDetector() {
+            if (barcodeDetector !== null || !('BarcodeDetector' in window)) return barcodeDetector;
+            try {
+                const wanted = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'itf'];
+                const supported = await window.BarcodeDetector.getSupportedFormats();
+                const formats = wanted.filter((format) => supported.includes(format));
+                barcodeDetector = formats.length ? new window.BarcodeDetector({ formats }) : false;
+            } catch {
+                barcodeDetector = false;
+            }
+            return barcodeDetector;
+        }
+
+        // Lit une image : détecteur natif du téléphone si disponible, sinon ZXing sur la zone centrale.
+        async function detectFrame() {
+            const detector = await getBarcodeDetector();
+            if (detector) {
+                const codes = await detector.detect(cameraVideo);
+                return codes[0]?.rawValue?.trim() || '';
+            }
+
+            const width = cameraVideo.videoWidth;
+            const height = cameraVideo.videoHeight;
+            if (!width || !height) return '';
+            const cropWidth = Math.round(width * 0.8);
+            const cropHeight = Math.round(height * 0.5);
+            scanCanvas.width = cropWidth;
+            scanCanvas.height = cropHeight;
+            scanCanvas.getContext('2d', { willReadFrequently: true })
+                .drawImage(cameraVideo, (width - cropWidth) / 2, (height - cropHeight) / 2, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight);
+            try {
+                return codeReader.decodeFromCanvas(scanCanvas).getText().trim();
+            } catch {
+                return '';
+            }
+        }
+
+        async function scanLoop() {
+            if (!cameraStream) return;
+            if (!scannerBusy && cameraVideo.readyState >= 2) {
+                try {
+                    const code = await detectFrame();
+                    if (code && cameraStream && !scannerBusy) await handleScannedCode(code);
+                } catch {
+                    // Image illisible : on réessaie à l'image suivante.
+                }
+            }
+            if (cameraStream) scanTimer = window.setTimeout(scanLoop, 100);
+        }
+
+        function videoTrack() {
+            return cameraStream?.getVideoTracks()[0] || null;
+        }
+
+        async function applyTrackSettings(settings) {
+            try {
+                await videoTrack()?.applyConstraints({ advanced: [settings] });
+            } catch {
+                // Réglage non pris en charge par cet appareil.
+            }
+        }
+
+        function setupCameraTools() {
+            const track = videoTrack();
+            const capabilities = track?.getCapabilities?.() || {};
+            const zoomBox = root.querySelector('[data-camera-zoom]');
+            const torch = root.querySelector('[data-camera-torch]');
+
+            if (capabilities.focusMode?.includes('continuous')) applyTrackSettings({ focusMode: 'continuous' });
+
+            zoomBox.replaceChildren();
+            zoomBox.hidden = !capabilities.zoom || capabilities.zoom.max < 1.5;
+            if (!zoomBox.hidden) {
+                const levels = [1, 2, 3].filter((level) => level >= capabilities.zoom.min && level <= capabilities.zoom.max);
+                const saved = Number(localStorage.getItem(ZOOM_KEY));
+                const initial = levels.includes(saved) ? saved : (levels.includes(2) ? 2 : levels[0]);
+                levels.forEach((level) => {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.dataset.zoom = String(level);
+                    button.textContent = `${level}×`;
+                    button.classList.toggle('is-active', level === initial);
+                    zoomBox.append(button);
+                });
+                applyTrackSettings({ zoom: initial });
+            }
+
+            torch.hidden = !capabilities.torch;
+            torch.classList.remove('is-active');
+        }
+
+        root.querySelector('[data-camera-zoom]')?.addEventListener('click', (event) => {
+            const button = event.target.closest('[data-zoom]');
+            if (!button) return;
+            const level = Number(button.dataset.zoom);
+            applyTrackSettings({ zoom: level });
+            localStorage.setItem(ZOOM_KEY, String(level));
+            button.parentElement.querySelectorAll('[data-zoom]').forEach((candidate) => candidate.classList.toggle('is-active', candidate === button));
+        });
+
+        root.querySelector('[data-camera-torch]')?.addEventListener('click', (event) => {
+            const button = event.currentTarget;
+            button.classList.toggle('is-active');
+            applyTrackSettings({ torch: button.classList.contains('is-active') });
+        });
+
+        // Toucher l'image relance la mise au point.
+        root.querySelector('[data-camera-viewport]')?.addEventListener('click', async () => {
+            const modes = videoTrack()?.getCapabilities?.().focusMode || [];
+            if (!modes.length) return;
+            cameraStatus.textContent = 'Mise au point…';
+            if (modes.includes('single-shot')) await applyTrackSettings({ focusMode: 'single-shot' });
+            if (modes.includes('continuous')) window.setTimeout(() => applyTrackSettings({ focusMode: 'continuous' }), 800);
+            if (!sheetItem) cameraStatus.textContent = 'Caméra active · présentez un code-barres';
+        });
+
         async function openCamera() {
             cameraModal.hidden = false;
             document.body.classList.add('sample-modal-open');
             cameraStatus.textContent = 'Autorisation de la caméra en cours…';
             cameraStatus.dataset.type = '';
+            const generation = draftGeneration;
 
             try {
-                scannerControls = await codeReader.decodeFromVideoDevice(undefined, cameraVideo, async (result) => {
-                    if (!result || scannerBusy) return;
-                    const code = result.getText().trim();
-                    const now = Date.now();
-                    if (!code || (code === lastScannedCode && now - lastScannedAt < 1500)) return;
-                    lastScannedCode = code;
-                    lastScannedAt = now;
-                    scannerBusy = true;
-                    const generation = draftGeneration;
-                    cameraStatus.textContent = `Code détecté : ${code}`;
-
-                    let sheetOpened = false;
-                    try {
-                        const data = await lookupBarcode(code);
-                        if (generation !== draftGeneration || currentStep !== 1 || cameraModal.hidden) return;
-                        const added = addProduct(data.product);
-                        if (added) {
-                            openScanSheet(added.item, added.isNew);
-                            sheetOpened = true;
-                        }
-                    } catch (error) {
-                        cameraStatus.textContent = error.message;
-                        cameraStatus.dataset.type = 'error';
-                        if (error.status === 401) window.location.reload();
-                    } finally {
-                        // Le scan reste en pause tant que la date n'est pas validée.
-                        if (!sheetOpened) {
-                            window.setTimeout(() => {
-                                scannerBusy = false;
-                            }, 450);
-                        }
-                    }
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: false,
+                    video: {
+                        facingMode: { ideal: 'environment' },
+                        width: { ideal: 1920 },
+                        height: { ideal: 1080 },
+                    },
                 });
+                if (cameraModal.hidden || generation !== draftGeneration) {
+                    stream.getTracks().forEach((track) => track.stop());
+                    return;
+                }
+                cameraStream = stream;
+                cameraVideo.srcObject = stream;
+                await cameraVideo.play();
+                setupCameraTools();
                 cameraStatus.textContent = 'Caméra active · présentez un code-barres';
+                scanLoop();
             } catch {
-                cameraStatus.textContent = 'Impossible d ouvrir la caméra. Vérifiez son autorisation ou utilisez la saisie manuelle.';
+                cameraStatus.textContent = 'Impossible d’ouvrir la caméra. Vérifiez son autorisation ou utilisez la saisie manuelle.';
                 cameraStatus.dataset.type = 'error';
             }
         }
@@ -754,8 +895,9 @@ if (root) {
 
         function closeCamera() {
             if (sheetItem) closeScanSheet();
-            scannerControls?.stop();
-            scannerControls = null;
+            window.clearTimeout(scanTimer);
+            cameraStream?.getTracks().forEach((track) => track.stop());
+            cameraStream = null;
             cameraVideo.srcObject = null;
             cameraModal.hidden = true;
             document.body.classList.remove('sample-modal-open');
