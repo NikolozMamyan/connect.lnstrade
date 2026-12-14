@@ -103,6 +103,8 @@ if (root) {
         let scannerBusy = false;
         let lastScannedCode = '';
         let lastScannedAt = 0;
+        let highlightReference = null;
+        let sheetItem = null;
         const codeReader = new BrowserMultiFormatReader();
 
         const cartElement = root.querySelector('[data-cart]');
@@ -119,6 +121,33 @@ if (root) {
         const cameraModal = root.querySelector('[data-camera-modal]');
         const cameraVideo = root.querySelector('[data-camera-video]');
         const cameraStatus = root.querySelector('[data-camera-status]');
+        const cameraCount = root.querySelector('[data-camera-count]');
+        const scanSheet = root.querySelector('[data-scan-sheet]');
+        const scanExpiry = root.querySelector('[data-scan-expiry]');
+        const scanError = root.querySelector('[data-scan-error]');
+
+        function isoToDisplay(iso) {
+            return iso ? iso.split('-').reverse().join('/') : '';
+        }
+
+        function maskDate(value) {
+            const digits = value.replace(/\D/g, '').slice(0, 8);
+            if (digits.length > 4) return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+            if (digits.length > 2) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+            return digits;
+        }
+
+        // Accepte JJ/MM/AA ou JJ/MM/AAAA et retourne AAAA-MM-JJ, ou null si invalide.
+        function parseDate(value) {
+            const digits = value.replace(/\D/g, '');
+            if (digits.length !== 6 && digits.length !== 8) return null;
+            const day = Number(digits.slice(0, 2));
+            const month = Number(digits.slice(2, 4));
+            const year = Number(digits.length === 6 ? `20${digits.slice(4)}` : digits.slice(4));
+            const date = new Date(year, month - 1, day);
+            if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+            return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        }
 
         function loadCart() {
             try {
@@ -143,16 +172,20 @@ if (root) {
         function renderCart() {
             cartElement.replaceChildren();
             const quantity = totalQuantity();
+            const missingDates = cart.filter((item) => !item.expiryDate).length;
             cartCount.textContent = String(quantity);
             cartSummary.textContent = quantity === 0
                 ? 'Aucun produit pour le moment'
-                : `${quantity} ${internalConsumption ? 'produit' : 'échantillon'}${quantity > 1 ? 's' : ''} · ${cart.length} référence${cart.length > 1 ? 's' : ''}`;
+                : `${quantity} ${internalConsumption ? 'produit' : 'échantillon'}${quantity > 1 ? 's' : ''} · ${cart.length} référence${cart.length > 1 ? 's' : ''}${missingDates ? ` · ${missingDates} date${missingDates > 1 ? 's' : ''} manquante${missingDates > 1 ? 's' : ''}` : ''}`;
+            if (cameraCount) cameraCount.textContent = `${quantity} produit${quantity > 1 ? 's' : ''} scanné${quantity > 1 ? 's' : ''}`;
             cartEmpty.hidden = cart.length > 0;
             nextProducts.disabled = cart.length === 0;
 
             cart.forEach((item, index) => {
                 const row = document.createElement('article');
                 row.className = 'sample-cart-item';
+                row.classList.toggle('is-new', item.reference === highlightReference);
+                row.classList.toggle('is-missing-date', !item.expiryDate);
                 row.dataset.reference = item.reference;
 
                 const identity = document.createElement('div');
@@ -182,47 +215,68 @@ if (root) {
                 remove.textContent = '×';
 
                 const expiry = document.createElement('div');
-                expiry.className = 'sample-field sample-cart-item__expiry';
+                expiry.className = 'sample-cart-item__expiry';
                 const expiryLabel = document.createElement('label');
                 expiryLabel.htmlFor = `sample-expiry-${index}`;
-                expiryLabel.textContent = 'Date de péremption *';
-                const expiryInput = document.createElement('input');
+                expiryLabel.textContent = 'Péremption';
+                const dateWrapper = document.createElement('div');
+                dateWrapper.className = 'sample-date-input';
+                dateWrapper.innerHTML = `
+                    <input type="text" inputmode="numeric" autocomplete="off" placeholder="JJ/MM/AAAA" maxlength="10" data-expiry-date data-date-mask>
+                    <span class="sample-date-input__picker">
+                        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="3"/><path d="M8 3v4m8-4v4M4 10h16"/></svg>
+                        <input type="date" tabindex="-1" aria-label="Choisir dans le calendrier" data-date-native>
+                    </span>
+                `;
+                const expiryInput = dateWrapper.querySelector('[data-expiry-date]');
                 expiryInput.id = expiryLabel.htmlFor;
-                expiryInput.type = 'date';
-                expiryInput.required = true;
-                expiryInput.dataset.expiryDate = '';
-                expiryInput.value = item.expiryDate || '';
+                expiryInput.value = isoToDisplay(item.expiryDate);
                 const expiryError = document.createElement('p');
                 expiryError.className = 'sample-field-error';
                 expiryError.dataset.errorFor = `lines.${index}.expiryDate`;
-                expiry.append(expiryLabel, expiryInput, expiryError);
+                expiry.append(expiryLabel, dateWrapper, expiryError);
 
                 row.append(identity, quantityControl, remove, expiry);
                 cartElement.append(row);
             });
 
+            highlightReference = null;
             saveCart();
         }
 
+        // Ajoute (ou incrémente) le produit et le remonte en tête de liste.
         function addProduct(product) {
-            if (submitting || currentStep !== 1) return;
-            const existing = cart.find((item) => item.reference === product.reference);
+            if (submitting || currentStep !== 1) return null;
+            let item = cart.find((candidate) => candidate.reference === product.reference);
+            const isNew = !item;
 
-            if (existing) {
-                existing.quantity = Math.min(999, existing.quantity + 1);
+            if (item) {
+                item.quantity = Math.min(999, item.quantity + 1);
+                cart = [item, ...cart.filter((candidate) => candidate !== item)];
             } else {
-                cart.push({
+                item = {
                     reference: product.reference,
                     designation: product.designation || product.reference,
                     barcode: product.barcode || null,
                     quantity: 1,
                     expiryDate: '',
-                });
+                };
+                cart.unshift(item);
             }
 
+            highlightReference = item.reference;
             renderCart();
             signalSuccess();
-            showToast(`${product.reference} ajouté${internalConsumption ? ' à votre consommation.' : ' à l’envoi.'}`);
+            if (cameraModal.hidden) showToast(`${product.reference} ajouté${internalConsumption ? ' à votre consommation.' : ' à l’envoi.'}`);
+            return { item, isNew };
+        }
+
+        // Après un ajout hors caméra : on place le curseur sur la date si elle manque.
+        function focusFirstRowDate(added) {
+            searchInput.value = '';
+            searchResults.hidden = true;
+            if (added && !added.item.expiryDate) cartElement.querySelector('[data-expiry-date]')?.focus();
+            else searchInput.focus();
         }
 
         function signalSuccess() {
@@ -297,6 +351,18 @@ if (root) {
 
             searchForm.classList.add('is-loading');
             try {
+                // Douchette : un code-barres est ajouté directement, sans passer par la liste.
+                if (/^\d{6,14}$/.test(query)) {
+                    try {
+                        const data = await lookupBarcode(query);
+                        if (generation !== draftGeneration || currentStep !== 1) return;
+                        focusFirstRowDate(addProduct(data.product));
+                        return;
+                    } catch (error) {
+                        if (error.status !== 404) throw error;
+                    }
+                }
+
                 const data = await searchProducts(query);
                 if (generation !== draftGeneration || currentStep !== 1) return;
                 renderSearchResults(data.products || []);
@@ -311,10 +377,7 @@ if (root) {
         searchResults?.addEventListener('click', (event) => {
             const button = event.target.closest('[data-product]');
             if (!button) return;
-            addProduct(JSON.parse(button.dataset.product));
-            searchInput.value = '';
-            searchResults.hidden = true;
-            searchInput.focus();
+            focusFirstRowDate(addProduct(JSON.parse(button.dataset.product)));
         });
 
         cartElement?.addEventListener('click', (event) => {
@@ -333,20 +396,57 @@ if (root) {
             renderCart();
         });
 
+        // Saisie de date masquée (JJ/MM/AAAA) + calendrier natif, partagé entre la liste et le scanner.
+        root.addEventListener('input', (event) => {
+            if (event.target.matches('[data-date-mask]')) {
+                event.target.value = maskDate(event.target.value);
+            } else if (event.target.matches('[data-date-native]')) {
+                const text = event.target.closest('.sample-date-input').querySelector('[data-date-mask]');
+                text.value = isoToDisplay(event.target.value);
+                text.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        });
+        root.addEventListener('click', (event) => {
+            const native = event.target.closest('[data-date-native]');
+            if (!native) return;
+            native.value = parseDate(native.closest('.sample-date-input').querySelector('[data-date-mask]').value) || '';
+            try { native.showPicker(); } catch { /* le navigateur ouvre le sélecteur seul */ }
+        });
+
         cartElement?.addEventListener('input', (event) => {
             if (!event.target.matches('[data-expiry-date]')) return;
             const row = event.target.closest('[data-reference]');
             const item = cart.find((candidate) => candidate.reference === row.dataset.reference);
-            if (item) {
-                item.expiryDate = event.target.value;
-                row.querySelector('[data-error-for]').textContent = '';
-                saveCart();
-            }
+            if (!item) return;
+            item.expiryDate = parseDate(event.target.value) || '';
+            row.classList.toggle('is-missing-date', !item.expiryDate);
+            row.querySelector('[data-error-for]').textContent = '';
+            saveCart();
+        });
+        cartElement?.addEventListener('focusout', (event) => {
+            if (!event.target.matches('[data-expiry-date]') || !event.target.value) return;
+            if (!parseDate(event.target.value)) event.target.closest('[data-reference]').querySelector('[data-error-for]').textContent = 'Date invalide (JJ/MM/AAAA).';
+        });
+        cartElement?.addEventListener('keydown', (event) => {
+            if (event.key !== 'Enter' || !event.target.matches('[data-expiry-date]')) return;
+            event.preventDefault();
+            searchInput.focus();
         });
 
         function validateProducts() {
             if (!cart.length) return false;
-            return Array.from(cartElement.querySelectorAll('[data-expiry-date]')).every((input) => input.reportValidity());
+            const rows = Array.from(cartElement.querySelectorAll('[data-reference]'));
+            let firstInvalid = null;
+            cart.forEach((item, index) => {
+                if (item.expiryDate) return;
+                rows[index].querySelector('[data-error-for]').textContent = 'Date de péremption obligatoire.';
+                firstInvalid ??= rows[index].querySelector('[data-expiry-date]');
+            });
+            if (!firstInvalid) return true;
+            firstInvalid.focus();
+            firstInvalid.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            showToast('Renseignez toutes les dates de péremption.', 'error');
+            return false;
         }
 
         function goToStep(step) {
@@ -573,20 +673,26 @@ if (root) {
                     const generation = draftGeneration;
                     cameraStatus.textContent = `Code détecté : ${code}`;
 
+                    let sheetOpened = false;
                     try {
                         const data = await lookupBarcode(code);
-                        if (generation !== draftGeneration || currentStep !== 1) return;
-                        addProduct(data.product);
-                        cameraStatus.textContent = `${data.product.reference} ajouté · continuez à scanner`;
-                        cameraStatus.dataset.type = 'success';
+                        if (generation !== draftGeneration || currentStep !== 1 || cameraModal.hidden) return;
+                        const added = addProduct(data.product);
+                        if (added) {
+                            openScanSheet(added.item, added.isNew);
+                            sheetOpened = true;
+                        }
                     } catch (error) {
                         cameraStatus.textContent = error.message;
                         cameraStatus.dataset.type = 'error';
                         if (error.status === 401) window.location.reload();
                     } finally {
-                        window.setTimeout(() => {
-                            scannerBusy = false;
-                        }, 450);
+                        // Le scan reste en pause tant que la date n'est pas validée.
+                        if (!sheetOpened) {
+                            window.setTimeout(() => {
+                                scannerBusy = false;
+                            }, 450);
+                        }
                     }
                 });
                 cameraStatus.textContent = 'Caméra active · présentez un code-barres';
@@ -596,7 +702,58 @@ if (root) {
             }
         }
 
+        function openScanSheet(item, isNew) {
+            sheetItem = item;
+            scanSheet.querySelector('[data-scan-title]').textContent = item.designation || item.reference;
+            scanSheet.querySelector('[data-scan-detail]').textContent = `${item.reference}${item.barcode ? ` · ${item.barcode}` : ''}`;
+            const badge = scanSheet.querySelector('[data-scan-badge]');
+            badge.textContent = isNew ? 'Nouveau produit' : 'Déjà scanné · +1';
+            badge.dataset.type = isNew ? 'new' : 'repeat';
+            scanSheet.querySelector('[data-scan-quantity-value]').textContent = String(item.quantity);
+            scanExpiry.value = isoToDisplay(item.expiryDate);
+            scanError.textContent = '';
+            cameraStatus.textContent = 'Scan en pause · saisissez la date';
+            cameraStatus.dataset.type = 'success';
+            scanSheet.hidden = false;
+            cameraModal.classList.add('has-sheet');
+            scanExpiry.focus();
+            if (item.expiryDate) scanExpiry.select();
+        }
+
+        function closeScanSheet() {
+            sheetItem = null;
+            scanSheet.hidden = true;
+            cameraModal.classList.remove('has-sheet');
+            lastScannedAt = Date.now();
+            scannerBusy = false;
+            cameraStatus.textContent = 'Présentez le code-barres suivant';
+            cameraStatus.dataset.type = '';
+        }
+
+        scanSheet?.addEventListener('submit', (event) => {
+            event.preventDefault();
+            if (!sheetItem) return;
+            const iso = parseDate(scanExpiry.value);
+            if (!iso) {
+                scanError.textContent = scanExpiry.value ? 'Date invalide (JJ/MM/AAAA).' : 'Saisissez la date ou choisissez « Plus tard ».';
+                scanExpiry.focus();
+                return;
+            }
+            sheetItem.expiryDate = iso;
+            renderCart();
+            closeScanSheet();
+        });
+        scanSheet?.querySelector('[data-scan-skip]').addEventListener('click', closeScanSheet);
+        scanSheet?.addEventListener('click', (event) => {
+            const step = event.target.closest('[data-scan-step]');
+            if (!step || !sheetItem) return;
+            sheetItem.quantity = Math.min(999, Math.max(1, sheetItem.quantity + Number(step.dataset.scanStep)));
+            scanSheet.querySelector('[data-scan-quantity-value]').textContent = String(sheetItem.quantity);
+            renderCart();
+        });
+
         function closeCamera() {
+            if (sheetItem) closeScanSheet();
             scannerControls?.stop();
             scannerControls = null;
             cameraVideo.srcObject = null;

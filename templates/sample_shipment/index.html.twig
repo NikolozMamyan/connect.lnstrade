@@ -134,7 +134,7 @@
                             <div>
                                 <span class="sample-card__number">01</span>
                                 <h2>Scanner les produits</h2>
-                                <p>Un nouveau scan du même article augmente automatiquement sa quantité.</p>
+                                <p>Scannez, saisissez la date, enchaînez. Le dernier produit scanné apparaît en haut.</p>
                             </div>
                             <button class="sample-camera-button" type="button" data-open-camera>
                                 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h3l2-3h6l2 3h3v13H4z"/><circle cx="12" cy="13" r="4"/></svg>
@@ -333,9 +333,9 @@
                     <div class="sample-camera__header">
                         <div>
                             <strong>Scanner un produit</strong>
-                            <span>Placez le code-barres dans le cadre</span>
+                            <span data-camera-count>0 produit scanné</span>
                         </div>
-                        <button type="button" data-close-camera aria-label="Fermer le scanner">×</button>
+                        <button class="sample-camera__done" type="button" data-close-camera>Terminer</button>
                     </div>
                     <div class="sample-camera__viewport">
                         <video data-camera-video playsinline muted></video>
@@ -343,6 +343,36 @@
                         <div class="sample-camera__line"></div>
                     </div>
                     <p class="sample-camera__status" data-camera-status>Autorisation de la caméra en cours…</p>
+
+                    <form class="sample-scan-sheet" data-scan-sheet novalidate hidden>
+                        <div class="sample-scan-sheet__product">
+                            <span class="sample-scan-sheet__badge" data-scan-badge>Nouveau</span>
+                            <strong data-scan-title></strong>
+                            <small data-scan-detail></small>
+                        </div>
+                        <div class="sample-scan-sheet__fields">
+                            <div class="sample-scan-sheet__date">
+                                <label for="sample-scan-expiry">Date de péremption</label>
+                                <div class="sample-date-input">
+                                    <input id="sample-scan-expiry" type="text" inputmode="numeric" autocomplete="off" placeholder="JJ/MM/AAAA" maxlength="10" data-scan-expiry data-date-mask>
+                                    <span class="sample-date-input__picker">
+                                        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="3"/><path d="M8 3v4m8-4v4M4 10h16"/></svg>
+                                        <input type="date" tabindex="-1" aria-label="Choisir dans le calendrier" data-date-native>
+                                    </span>
+                                </div>
+                            </div>
+                            <div class="sample-quantity" data-scan-quantity>
+                                <button type="button" data-scan-step="-1" aria-label="Diminuer">−</button>
+                                <strong data-scan-quantity-value>1</strong>
+                                <button type="button" data-scan-step="1" aria-label="Augmenter">+</button>
+                            </div>
+                        </div>
+                        <p class="sample-field-error" data-scan-error></p>
+                        <div class="sample-scan-sheet__actions">
+                            <button class="sample-button sample-button--ghost" type="button" data-scan-skip>Plus tard</button>
+                            <button class="sample-button sample-button--primary" type="submit">Valider · scanner le suivant</button>
+                        </div>
+                    </form>
                 </section>
             </div>
         {% endif %}
