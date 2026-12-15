@@ -39,10 +39,14 @@ class ErpProductExportService
         for ($page = 1; $page <= $totalPages; ++$page) {
             $offset = ($page - 1) * self::BATCH_SIZE;
             $batch = array_slice($activeArticles, $offset, self::BATCH_SIZE);
-            $references = array_values(array_filter(array_map(
+            $references = array_map(
                 fn (array $article): ?string => $this->nullableString($article['reference'] ?? null),
-                $batch
-            )));
+                $batch,
+            );
+            $references = array_values(array_filter(
+                $references,
+                static fn (?string $reference): bool => $reference !== null,
+            ));
             $existingProducts = $this->erpProductRepository->findIndexedByReferences($references);
 
             foreach ($batch as $article) {
